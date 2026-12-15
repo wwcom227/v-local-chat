@@ -16,14 +16,15 @@ import sys
 import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import mkdtemp
 from threading import Timer
 
 try:
-    from flask import Flask, jsonify, render_template, request, send_file, Response
+    from flask import Flask, g, jsonify, render_template, request, send_file, Response
 except ImportError:
     print("Flask not found. Installing...")
     subprocess.check_call([sys.executable, "-m", "pip", "install", "flask"])
-    from flask import Flask, jsonify, render_template, request, send_file, Response
+    from flask import Flask, g, jsonify, render_template, request, send_file, Response
 
 try:
     import zstandard as zstd
@@ -47,17 +48,11 @@ app = Flask(__name__, template_folder="templates", static_folder="static")
 # 读取/分析引擎（本项目原创，clean-room 实现）。面板直接调用它，不再 shell 外部脚本。
 sys.path.insert(0, str(Path(__file__).parent.parent / "engine"))
 import vault as engine
+import snapshot
 
 DEFAULT_DECRYPTED_DIR = engine.DECRYPTED_DIR
 OUTPUT_DIR = Path(__file__).parent.parent / "output"
 WECHAT_CONTAINER = engine.WECHAT_CONTAINER
-
-WECHAT_DATA_DIR = engine.WECHAT_DATA_DIR
-IMAGE_AES_KEY, IMAGE_XOR_KEY = engine.IMAGE_AES_KEY, engine.IMAGE_XOR_KEY
-if IMAGE_AES_KEY:
-    print(f"[+] Image decryption ready (aes_key={IMAGE_AES_KEY})")
-else:
-    print("[!] Image decryption keys not found — 请确认已按 docs/ 准备好解密库与附件目录")
 
 decrypt_v2_dat = engine.decrypt_v2_dat
 _dat_image_kind = engine._dat_kind
@@ -65,7 +60,7 @@ find_video_file = engine.find_video_file
 
 
 def _build_media_hash_map(chat_username):
-    return engine._media_hash_map(chat_username)
+    return engine._media_hash_map(chat_username, current_snapshot().root)
 
 
 def find_image_file(chat_username, create_time, prefer_thumb=False,
@@ -115,8 +110,38 @@ def _convert_wxgf_to_jpeg(data):
     return data
 
 
-def get_decrypted_dir():
-    return DEFAULT_DECRYPTED_DIR
+def current_snapshot():
+    if "source_snapshot" not in g:
+        try:
+            g.source_snapshot = snapshot.inspect(DEFAULT_DECRYPTED_DIR)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise snapshot.SnapshotError("无法确认本地副本，请检查目录、清单和分库。") from exc
+    expected = request.headers.get("X-Snapshot-Revision")
+    if expected is not None and expected != g.source_snapshot.revision:
+        raise snapshot.SnapshotError("副本已更新，请重新运行报告后再导出。")
+    return g.source_snapshot
+
+
+def verify_snapshot(snap):
+    try:
+        snap.recheck(DEFAULT_DECRYPTED_DIR)
+    except (OSError, ValueError) as exc:
+        raise snapshot.SnapshotError("读取期间副本不可用，请重新查询。") from exc
+
+
+@app.errorhandler(snapshot.SnapshotError)
+def snapshot_error(error):
+    return jsonify(ok=False, error=str(error), live_sync=False), 409
+
+
+@app.after_request
+def mark_snapshot(response):
+    if "source_snapshot" in g:
+        status = g.source_snapshot.status()
+        response.headers["X-Snapshot-At"] = status["snapshot_at"] or "unknown"
+        response.headers["X-Snapshot-Revision"] = status["revision"]
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def decompress_content(content):
@@ -128,12 +153,8 @@ def decompress_content(content):
 
 
 def search_contacts_and_groups(query):
-    decrypted = get_decrypted_dir()
-    contact_db = decrypted / "contact/contact.db"
-    if not contact_db.exists():
-        return []
-
-    conn = sqlite3.connect(contact_db)
+    snap = current_snapshot()
+    conn = snapshot.connect(snap.root / "contact/contact.db")
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
     results = []
@@ -163,30 +184,12 @@ def search_contacts_and_groups(query):
                 "display": display,
                 "type": "group" if is_group else "contact",
             })
-    except Exception as e:
-        print(f"Search error: {e}")
+    except sqlite3.Error as exc:
+        raise snapshot.SnapshotError("联系人查询失败。") from exc
     finally:
         conn.close()
+    verify_snapshot(snap)
     return results
-
-
-def _to_ts(s):
-    if not s:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return int(datetime.strptime(s, fmt).timestamp())
-        except ValueError:
-            continue
-    return None
-
-
-def get_chat_history(username, start_time, end_time, limit=2000):
-    try:
-        return engine.get_chat_history(username, _to_ts(start_time), _to_ts(end_time), limit=limit)
-    except Exception as e:
-        print(f"get_chat_history error: {e}")
-        return []
 
 
 def aggregate_by_person(messages):
@@ -390,20 +393,31 @@ def enrich_image_urls(messages, chat_username):
 
 
 def fetch_messages_for_targets(usernames, start_date_str, end_date_str):
-    start = datetime.strptime(start_date_str, "%Y-%m-%d")
-    end = datetime.strptime(end_date_str, "%Y-%m-%d") + timedelta(days=1)
+    snap = current_snapshot()
+    try:
+        start = datetime.strptime(start_date_str, "%Y-%m-%d")
+        end = datetime.strptime(end_date_str, "%Y-%m-%d") + timedelta(days=1)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise snapshot.SnapshotError("日期格式无效。") from exc
+    if end <= start:
+        raise snapshot.SnapshotError("起止日期顺序有误。")
+    # The engine includes both endpoints and stores whole seconds.
+    first, last = int(start.timestamp()), int(end.timestamp()) - 1
+    if snap.cutoff:
+        last = min(last, int(snap.cutoff.timestamp()))
+        if first > last:
+            raise snapshot.SnapshotError("快照早于请求时段，无法判断消息数量。")
 
     all_messages = []
     for username in usernames:
-        current = start
-        while current < end:
-            next_day = current + timedelta(days=1)
-            day_start = current.strftime("%Y-%m-%d 00:00")
-            day_end = next_day.strftime("%Y-%m-%d 00:00")
-            msgs = get_chat_history(username, day_start, day_end, limit=1000)
+        try:
+            msgs = engine.get_chat_history(username, first, last, limit=None,
+                                           resolve_media=False, decrypted_dir=snap.root)
             enrich_image_urls(msgs, username)
-            all_messages.extend(msgs)
-            current = next_day
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise snapshot.SnapshotError("会话读取失败，未确认消息数量。") from exc
+        all_messages.extend(msgs)
+    verify_snapshot(snap)
     return all_messages
 
 
@@ -666,6 +680,27 @@ def api_info_export():
     })
 
 
+def snapshot_note():
+    cutoff = current_snapshot().cutoff
+    stamp = cutoff.isoformat() if cutoff else "时间未知"
+    return f"> 本地快照 {stamp}，未核实客户端同步完整性。\n\n"
+
+
+def new_export_folder(label, start_date, end_date):
+    # A stale preview or failed re-export must never erase an earlier report.
+    current_snapshot()
+    try:
+        first = datetime.strptime(start_date, "%Y-%m-%d")
+        last = datetime.strptime(end_date, "%Y-%m-%d")
+    except (TypeError, ValueError) as exc:
+        raise snapshot.SnapshotError("日期格式无效。") from exc
+    if first > last:
+        raise snapshot.SnapshotError("起止日期顺序有误。")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    prefix = f"{label}_{first:%Y%m%d}_{last:%Y%m%d}_"
+    return Path(mkdtemp(prefix=prefix, dir=OUTPUT_DIR))
+
+
 @app.route("/api/export/group-digest", methods=["POST"])
 def api_export_group_digest():
     data = request.json
@@ -678,6 +713,7 @@ def api_export_group_digest():
         return jsonify({"error": "缺少必填参数"}), 400
 
     md = f"# 群聊精华\n\n> 时间范围：{start_date} ~ {end_date}\n\n"
+    md += snapshot_note()
 
     for username in usernames:
         msgs = fetch_messages_for_targets([username], start_date, end_date)
@@ -725,6 +761,7 @@ def api_export_info_export():
         return jsonify({"error": "缺少必填参数"}), 400
 
     md = f"# 信息导出\n\n> 时间范围：{start_date} ~ {end_date}\n\n"
+    md += snapshot_note()
 
     for username in usernames:
         msgs = fetch_messages_for_targets([username], start_date, end_date)
@@ -782,6 +819,7 @@ def api_export_material_extract():
                 all_links.append({"url": clean, "sender": msg.get("sender", ""), "time": msg.get("time", "")})
 
     md = f"# 素材提取 — {names}\n\n"
+    md += snapshot_note()
     md += f"> 时间范围：{start_date} ~ {end_date}\n"
     md += f"> 总消息：{len(all_messages)} · 素材组：{len(material_groups)}\n\n"
 
@@ -829,17 +867,15 @@ def api_export_info_to_folder():
     if not usernames or not start_date or not end_date:
         return jsonify({"error": "缺少必填参数"}), 400
 
-    date_tag = f"{start_date.replace('-', '')}_{end_date.replace('-', '')}"
     label = re.sub(r'[^\w一-鿿]+', '_', "_".join(names.get(u, u) for u in usernames))[:40].strip("_") or "export"
-    export_dir = OUTPUT_DIR / f"对话备份_{label}_{date_tag}"
-    if export_dir.exists():
-        shutil.rmtree(export_dir)
+    export_dir = new_export_folder("对话备份_" + label, start_date, end_date)
     media_dir = export_dir / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
 
     n_img = n_vid = n_miss = 0
     _wk = "一二三四五六日"
     md = f"# 对话备份\n\n> 时间范围：{start_date} ~ {end_date}\n\n"
+    md += snapshot_note()
     for username in usernames:
         msgs = fetch_messages_for_targets([username], start_date, end_date)
         display = names.get(username, username)
@@ -919,12 +955,7 @@ def api_export_material_to_folder():
     material_groups = group_materials_by_time(all_messages, gap_minutes=2)
 
     safe_name = re.sub(r'[^\w一-鿿]+', '_', names or "export").strip("_")
-    date_tag = f"{start_date.replace('-', '')}_{end_date.replace('-', '')}"
-    export_dir = OUTPUT_DIR / f"素材_{safe_name}_{date_tag}"
-    if export_dir.exists():
-        shutil.rmtree(export_dir)
-    export_dir.mkdir(parents=True, exist_ok=True)
-
+    export_dir = new_export_folder("素材_" + safe_name[:40], start_date, end_date)
     total_images = 0
     total_videos = 0
 
@@ -1012,24 +1043,9 @@ def api_export_material_to_folder():
 
 @app.route("/api/sync", methods=["POST"])
 def api_sync():
-    """增量同步（解密）。发布包不捆绑解密引擎（见 docs/key-extraction-technique.md）。
-    如你已自备解密脚本，可用环境变量 VLC_DECRYPT_CMD 指定其命令，此按钮即会调用它；
-    否则返回指引，请按文档自行准备/更新已解密库。"""
-    cmd = os.environ.get("VLC_DECRYPT_CMD")
-    if not cmd:
-        return jsonify({
-            "ok": False,
-            "message": "本发布包不含解密引擎。请按 docs/key-extraction-technique.md 自行准备"
-                       "已解密库；或设置环境变量 VLC_DECRYPT_CMD 指向你的解密命令后再点此。",
-        })
-    try:
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300)
-        lines = (result.stdout + result.stderr).strip().split("\n")
-        return jsonify({"ok": True, "message": "\n".join([l for l in lines if l.strip()][-5:])})
-    except subprocess.TimeoutExpired:
-        return jsonify({"error": "解密超时（>5分钟）", "ok": False}), 504
-    except Exception as e:
-        return jsonify({"error": str(e), "ok": False}), 500
+    """Inspect the published copy only. Never run a shell hook from an HTTP request."""
+    snap = current_snapshot()
+    return jsonify(ok=True, status="snapshot_checked", **snap.status())
 
 
 @app.route("/api/download/<report_type>", methods=["POST"])

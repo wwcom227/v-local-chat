@@ -1,3 +1,7 @@
+> **个人研究分支 · [按群查询和快照更新](docs/snapshots.md)**
+>
+> 新增只读群聊 CLI。每次调用重新核对已经发布的本地副本，支持日期目录切换和过期提示。此分支不会从微信客户端获取最新消息。面板的检查按钮只报告本地副本状态。下方展示与历史说明来自上游。
+
 <p align="center">
   <img src="assets/wechat-logo.png" width="260" alt="v-local-chat">
 </p>
@@ -81,40 +85,20 @@
 
 <br>
 
-## 三步跑起来
+## 使用已有独立副本
 
-> **最省心：把这个仓库丢给你的命令行 Agent**（Claude Code / Codex / Grok build…），让它照着 [`docs/`](docs/) 帮你跑通。全程你只在两个点上亲手配合：**输一次本机密码、扫码登录**。其余复制、抓密钥、解密、起面板，Agent 都能代劳。
+按 [快照说明](docs/snapshots.md) 配置已获授权的独立数据目录。可以单独使用 CLI，无需启动面板。群名示例为虚构数据。
 
 ```bash
-# 1) 获取密钥（一次性，指引见 docs/01-获取密钥-指引.md，本仓库不含抓取脚本）
-
-# 2) 用密钥把聊天库解密成明文
-python3 engine/decrypt_db.py --db-dir "<容器>/db_storage" \
-    --keys ~/.config/wechat-keys.json \
-    --out  "~/Library/Application Support/wechat-local-vault/decrypted/current"
-
-# 3) 起面板（或双击 启动.command，会自动停掉旧实例再启动）
-pip3 install flask pycryptodome zstandard
-python3 panel/server.py            # 打开 http://127.0.0.1:5678
+python3 -B engine/group_query.py --check
+python3 -B engine/group_query.py --group '示例讨论群' --period 本周
 ```
-
-也可当 Claude Code Skill 用（见 `SKILL.md`），让 AI 直接调 `engine/vault.py` 读取分析。
-
-<br>
 
 ## 常见问题
 
-**会不会封号？**
+**为什么最新消息没有出现？**
 
-不会。核心操作都在你 Mac 本机完成，服务端监听不到。真正要避免的只有：别去自动化点软件界面、别高频操作。正常准备一次密钥、之后纯本地只读，安全。
-
-**会不会影响我的账号、导致登录 / 截图异常？**
-
-不会。准备密钥时是对**复制到桌面的副本**操作，不动 `Applications` 里的原版，你怎么折腾都不影响日常在用的那个。
-
-**Windows 能用吗？**
-
-从技术逻辑判断不一定行。macOS 一定可以，4.1.9 及以上都验证过（含最新 `4.1.12`，实测通过）。
+检查快照时间、群内最后一条记录和查询时间范围。没有新的数据来源时，重新查询旧副本无法得到新消息。无法仅凭本地副本确认客户端同步完整，也无法保证第三方工具对登录状态没有影响。
 
 **图片一定能拿到高清吗？**
 

@@ -17,6 +17,7 @@ import os
 import re
 import sqlite3
 import struct
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -88,7 +89,10 @@ def normalize_emoji(text: str) -> str:
 
 # ---------------- 低层辅助 ----------------
 def connect(path: Path) -> sqlite3.Connection:
-    con = sqlite3.connect(path)
+    con = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)
+    con.execute("PRAGMA trusted_schema=OFF")
+    con.execute("PRAGMA query_only=ON")
+    con.execute("PRAGMA temp_store=MEMORY")
     con.row_factory = sqlite3.Row
     return con
 
@@ -137,7 +141,7 @@ def message_table(username: str) -> str:
 
 def message_dbs(decrypted_dir: Path):
     d = decrypted_dir / "message"
-    return sorted(d.glob("message_[0-9]*.db")) if d.is_dir() else []
+    return sorted(p for p in d.iterdir() if re.fullmatch(r"message_[0-9]+\.db", p.name)) if d.is_dir() else []
 
 
 def load_contacts(decrypted_dir: Path):
@@ -146,7 +150,7 @@ def load_contacts(decrypted_dir: Path):
     contacts, aliases = {}, {}
     if not db.exists():
         return contacts, aliases
-    with connect(db) as con:
+    with closing(connect(db)) as con:
         if not table_exists(con, "contact"):
             return contacts, aliases
         cols = table_columns(con, "contact")
@@ -275,7 +279,7 @@ def build_group_roster(decrypted_dir, username):
     roster = {}
     target = message_table(username)
     for db in message_dbs(decrypted_dir):
-        with connect(db) as con:
+        with closing(connect(db)) as con:
             if not table_exists(con, target):
                 continue
             cols = table_columns(con, target)
@@ -475,7 +479,7 @@ def _has_message_table(username, decrypted_dir=None):
     target = message_table(username)
     for db in message_dbs(d):
         try:
-            with connect(db) as con:
+            with closing(connect(db)) as con:
                 if table_exists(con, target):
                     return True
         except sqlite3.Error:
@@ -523,7 +527,7 @@ def resolve_chat_username(query, decrypted_dir=None):
 
 
 def get_chat_history(username, start_ts=None, end_ts=None, limit=_DEFAULT_LIMIT,
-                     resolve_media=True):
+                     resolve_media=True, decrypted_dir=None):
     """读取某会话某时间段的消息，含我们原创的引用/@/花名册/表情加工。
 
     limit 语义（踩过坑，别改回去）：**给了时间范围就默认取全量**——否则用户拉一整月
@@ -537,19 +541,22 @@ def get_chat_history(username, start_ts=None, end_ts=None, limit=_DEFAULT_LIMIT,
         _tail = False
     # 允许传"群名/备注名/昵称"：不解析成真实 username 就会算出不存在的表名、
     # 静默返回 0 条（SKILL.md 里承诺的就是"联系人或群名/username"都能用）。
-    username = resolve_chat_username(username)
-    contacts, aliases = load_contacts(DECRYPTED_DIR)
+    directory = decrypted_dir or DECRYPTED_DIR
+    username = resolve_chat_username(username, directory)
+    contacts, aliases = load_contacts(directory)
     chat = {"username": username, "display_name": contacts.get(username, username),
             "is_group": "@chatroom" in username}
     target = message_table(username)
-    roster = build_group_roster(DECRYPTED_DIR, username) if chat["is_group"] else {}
+    roster = build_group_roster(directory, username) if chat["is_group"] else {}
     roster.update({a: n for a, n in aliases.items() if a not in roster})
     rows = []
-    for db in message_dbs(DECRYPTED_DIR):
-        with connect(db) as con:
+    found_table = False
+    for db in message_dbs(directory):
+        with closing(connect(db)) as con:
             if not table_exists(con, target):
                 continue
             cols = table_columns(con, target)
+            found_table = True
             sel = ["local_id", "local_type", "real_sender_id", "create_time", "message_content"]
             sel.append("compress_content" if "compress_content" in cols else "NULL AS compress_content")
             sel.append("WCDB_CT_message_content AS flag" if "WCDB_CT_message_content" in cols else "NULL AS flag")
@@ -565,6 +572,8 @@ def get_chat_history(username, start_ts=None, end_ts=None, limit=_DEFAULT_LIMIT,
             name2id = load_name2id(con)  # 每库加载一次，别放进行循环
             for r in con.execute(sql, params):
                 rows.append(_row_to_message(r, chat, contacts, name2id, roster))
+    if decrypted_dir is not None and not found_table:
+        raise ValueError("指定副本缺少会话表")
     rows.sort(key=lambda m: (m["timestamp"], str(m["local_id"])))
     if limit:
         rows = rows[-limit:] if _tail else rows[:limit]
@@ -581,7 +590,7 @@ def search_contacts(query, decrypted_dir=None):
         return []
     q = query.lower()
     out = []
-    with connect(db) as con:
+    with closing(connect(db)) as con:
         cols = table_columns(con, "contact")
         want = [c for c in ("username", "remark", "nick_name", "alias") if c in cols]
         for r in con.execute(f"SELECT {','.join(want)} FROM contact"):
@@ -709,11 +718,11 @@ def _dat_kind(path):
     return "other"
 
 
-def _media_hash_map(username):
+def _media_hash_map(username, decrypted_dir=None):
     result = {}
     target = message_table(username)
-    for db in message_dbs(DECRYPTED_DIR):
-        with connect(db) as con:
+    for db in message_dbs(decrypted_dir or DECRYPTED_DIR):
+        with closing(connect(db)) as con:
             if not table_exists(con, target) or "packed_info_data" not in table_columns(con, target):
                 continue
             try:

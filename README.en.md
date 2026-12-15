@@ -1,3 +1,5 @@
+> **Personal research fork.** [Snapshot reader](docs/snapshots.md) opens already-published local SQLite copies on demand. It cannot fetch live messages. The panel checks the copy and never launches a sync command. The following overview describes upstream.
+
 # v-local-chat
 
 **Turn your local chat history into readable daily digests, highlights, and material — with one click.** Runs fully locally: no upload, no network, no third-party API.

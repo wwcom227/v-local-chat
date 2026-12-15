@@ -137,8 +137,8 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
     <button class="nav-item" data-tab="material-extract" onclick="switchTab('material-extract', this)">素材提取</button>
     <button class="nav-item" data-tab="info-export" onclick="switchTab('info-export', this)">信息导出</button>
     <div style="flex:1"></div>
-    <button id="sync-btn" onclick="syncData()" style="margin:12px 16px;padding:8px 12px;background:#5a7a3a;color:white;border:none;border-radius:6px;cursor:pointer;font-size:13px">同步最新数据</button>
-    <div id="sync-status" style="padding:0 16px 12px;font-size:12px;color:#999"></div>
+    <button id="sync-btn" onclick="syncData()" style="margin:12px 16px;padding:8px 12px;background:#5a7a3a;color:white;border:none;border-radius:6px;cursor:pointer;font-size:13px">检查本地副本</button>
+    <div id="sync-status" role="status" aria-live="polite" style="padding:0 16px 12px;font-size:12px;color:#999"></div>
   </div>
 
   <div class="main">
@@ -253,7 +253,7 @@ function initDates() {
   const today = new Date();
   const weekAgo = new Date(today);
   weekAgo.setDate(today.getDate() - 7);
-  const fmt = d => d.toISOString().slice(0, 10);
+  const fmt = d => [d.getFullYear(), String(d.getMonth()+1).padStart(2,"0"), String(d.getDate()).padStart(2,"0")].join("-");
 
   ['gd', 'me', 'ie'].forEach(scope => {
     document.getElementById(scope + '-end').value = fmt(today);
@@ -279,6 +279,8 @@ async function doSearch(q, scope) {
     let url = '/api/search?q=' + encodeURIComponent(q);
     if (scope === 'gd') url += '&type=group';
     const res = await fetch(url);
+    showSnapshot(res);
+    if (!res.ok) throw new Error('副本不可用');
     const items = await res.json();
     renderDropdown(scope, items);
   } catch(e) {
@@ -429,6 +431,10 @@ document.addEventListener('click', (e) => {
 async function runGroupDigest() {
   const btn = document.getElementById('gd-run');
   const results = document.getElementById('gd-results');
+  delete results.dataset.revision;
+  delete currentData['group-digest'];
+  document.getElementById('gd-download').classList.add('hidden');
+  document.getElementById('gd-export-folder')?.classList.add('hidden');
   const usernames = getSelectedUsernames('gd');
 
   if (usernames.length === 0) {
@@ -455,11 +461,14 @@ async function runGroupDigest() {
       })
     });
     const data = await res.json();
-    currentData['group-digest'] = data;
+    showSnapshot(res);
+    if (!res.ok) throw new Error(data.error || "无法确认副本");
     renderGroupDigest(data);
+    currentData['group-digest'] = res.headers.get('X-Snapshot-Revision');
+    results.dataset.revision = currentData['group-digest'];
     document.getElementById('gd-download').classList.remove('hidden');
   } catch(e) {
-    results.innerHTML = '<div class="empty">运行失败: ' + e.message + '</div>';
+    results.textContent = '运行失败 · ' + e.message;
   }
   btn.disabled = false;
   btn.textContent = '运行';
@@ -527,6 +536,10 @@ function renderGroupDigest(data) {
 async function runMaterialExtract() {
   const btn = document.getElementById('me-run');
   const results = document.getElementById('me-results');
+  delete results.dataset.revision;
+  delete currentData['material-extract'];
+  document.getElementById('me-download').classList.add('hidden');
+  document.getElementById('me-export-folder')?.classList.add('hidden');
   const usernames = getSelectedUsernames('me');
 
   if (usernames.length === 0) {
@@ -553,12 +566,15 @@ async function runMaterialExtract() {
       })
     });
     const data = await res.json();
-    currentData['material-extract'] = data;
+    showSnapshot(res);
+    if (!res.ok) throw new Error(data.error || "无法确认副本");
     renderMaterialExtract(data);
+    currentData['material-extract'] = res.headers.get('X-Snapshot-Revision');
+    results.dataset.revision = currentData['material-extract'];
     document.getElementById('me-download').classList.remove('hidden');
     document.getElementById('me-export-folder').classList.remove('hidden');
   } catch(e) {
-    results.innerHTML = '<div class="empty">运行失败: ' + e.message + '</div>';
+    results.textContent = '运行失败 · ' + e.message;
   }
   btn.disabled = false;
   btn.textContent = '运行';
@@ -659,6 +675,10 @@ function renderMaterialExtract(data) {
 async function runInfoExport() {
   const btn = document.getElementById('ie-run');
   const results = document.getElementById('ie-results');
+  delete results.dataset.revision;
+  delete currentData['info-export'];
+  document.getElementById('ie-download').classList.add('hidden');
+  document.getElementById('ie-export-folder')?.classList.add('hidden');
   const usernames = getSelectedUsernames('ie');
 
   if (usernames.length === 0) {
@@ -685,12 +705,15 @@ async function runInfoExport() {
       })
     });
     const data = await res.json();
-    currentData['info-export'] = data;
+    showSnapshot(res);
+    if (!res.ok) throw new Error(data.error || "无法确认副本");
     renderInfoExport(data);
+    currentData['info-export'] = res.headers.get('X-Snapshot-Revision');
+    results.dataset.revision = currentData['info-export'];
     document.getElementById('ie-download').classList.remove('hidden');
     document.getElementById('ie-export-folder').classList.remove('hidden');
   } catch(e) {
-    results.innerHTML = '<div class="empty">运行失败: ' + e.message + '</div>';
+    results.textContent = '运行失败 · ' + e.message;
   }
   btn.disabled = false;
   btn.textContent = '运行';
@@ -745,21 +768,21 @@ function downloadReport(type) {
     selections.gd.forEach(s => { gdNameMap[s.username] = s.display; });
     fetch('/api/export/group-digest', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', 'X-Snapshot-Revision': currentData['group-digest'] || ''},
       body: JSON.stringify({
         usernames: getSelectedUsernames('gd'),
         start_date: document.getElementById('gd-start').value,
         end_date: document.getElementById('gd-end').value,
         names: gdNameMap,
       })
-    }).then(res => res.blob()).then(blob => {
+    }).then(reportBlob).then(blob => {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `group-digest-${new Date().toISOString().slice(0,10)}.md`;
       a.click();
       URL.revokeObjectURL(url);
-    }).finally(() => { btn.textContent = '下载 Markdown'; btn.disabled = false; });
+    }).catch(e => alert(e.message)).finally(() => { btn.textContent = '下载 Markdown'; btn.disabled = false; });
     return;
   }
 
@@ -769,21 +792,21 @@ function downloadReport(type) {
     btn.disabled = true;
     fetch('/api/export/material-extract', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', 'X-Snapshot-Revision': currentData['material-extract'] || ''},
       body: JSON.stringify({
         usernames: getSelectedUsernames('me'),
         start_date: document.getElementById('me-start').value,
         end_date: document.getElementById('me-end').value,
         names: getSelectedDisplayNames('me').join(', '),
       })
-    }).then(res => res.blob()).then(blob => {
+    }).then(reportBlob).then(blob => {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `material-extract-${new Date().toISOString().slice(0,10)}.md`;
       a.click();
       URL.revokeObjectURL(url);
-    }).finally(() => { btn.textContent = '下载 Markdown'; btn.disabled = false; });
+    }).catch(e => alert(e.message)).finally(() => { btn.textContent = '下载 Markdown'; btn.disabled = false; });
     return;
   }
 
@@ -795,21 +818,21 @@ function downloadReport(type) {
     selections.ie.forEach(s => { nameMap[s.username] = s.display; });
     fetch('/api/export/info-export', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', 'X-Snapshot-Revision': currentData['info-export'] || ''},
       body: JSON.stringify({
         usernames: getSelectedUsernames('ie'),
         start_date: document.getElementById('ie-start').value,
         end_date: document.getElementById('ie-end').value,
         names: nameMap,
       })
-    }).then(res => res.blob()).then(blob => {
+    }).then(reportBlob).then(blob => {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `info-export-${new Date().toISOString().slice(0,10)}.md`;
       a.click();
       URL.revokeObjectURL(url);
-    }).finally(() => { btn.textContent = '下载 Markdown'; btn.disabled = false; });
+    }).catch(e => alert(e.message)).finally(() => { btn.textContent = '下载 Markdown'; btn.disabled = false; });
     return;
   }
 }
@@ -821,7 +844,7 @@ async function exportMaterialToFolder() {
   try {
     const res = await fetch('/api/export/material-to-folder', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', 'X-Snapshot-Revision': currentData['material-extract'] || ''},
       body: JSON.stringify({
         usernames: getSelectedUsernames('me'),
         start_date: document.getElementById('me-start').value,
@@ -863,7 +886,7 @@ async function exportInfoToFolder() {
   try {
     const res = await fetch('/api/export/info-to-folder', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', 'X-Snapshot-Revision': currentData['info-export'] || ''},
       body: JSON.stringify({
         usernames: getSelectedUsernames('ie'),
         start_date: document.getElementById('ie-start').value,
@@ -894,29 +917,49 @@ async function exportInfoToFolder() {
   setTimeout(() => { btn.textContent = '导出到文件夹（含图片视频）'; btn.disabled = false; }, 5000);
 }
 
+function showSnapshot(res) {
+  const status = document.getElementById('sync-status');
+  const stamp = res.headers.get('X-Snapshot-At');
+  const revision = res.headers.get('X-Snapshot-Revision');
+  if (revision) {
+    for (const scope of ['gd', 'me', 'ie']) {
+      const results = document.getElementById(scope + '-results');
+      if (results.dataset.revision && results.dataset.revision !== revision) {
+        results.textContent = '本地副本已更新，请重新运行报告。';
+        delete results.dataset.revision;
+        document.getElementById(scope + '-download').classList.add('hidden');
+        document.getElementById(scope + '-export-folder')?.classList.add('hidden');
+      }
+    }
+  }
+  status.style.color = res.ok ? '#665635' : '#a33';
+  status.textContent = !res.ok ? '副本检查或查询失败' :
+    (!stamp || stamp === 'unknown' ? '副本时间未知，无法确认覆盖范围' :
+    '本地快照截至 ' + new Date(stamp).toLocaleString() + '，之后的消息未覆盖');
+}
+
+async function reportBlob(res) {
+  showSnapshot(res);
+  if (!res.ok) throw new Error('无法读取报告，请检查副本和日期范围后重新运行。');
+  return res.blob();
+}
+
 async function syncData() {
   const btn = document.getElementById('sync-btn');
   const status = document.getElementById('sync-status');
   btn.disabled = true;
-  btn.textContent = '同步中...';
-  status.textContent = '正在增量解密数据库...';
-  status.style.color = '#999';
+  status.textContent = '正在核对本地副本…';
   try {
     const res = await fetch('/api/sync', {method: 'POST'});
     const data = await res.json();
-    if (data.ok) {
-      status.textContent = '同步完成';
-      status.style.color = '#5a7a3a';
-    } else {
-      status.textContent = '同步失败: ' + (data.error || '未知错误');
-      status.style.color = '#c44';
-    }
-  } catch(e) {
-    status.textContent = '同步失败: ' + e.message;
-    status.style.color = '#c44';
+    if (!res.ok || !data.ok) throw new Error(data.error || '检查失败');
+    showSnapshot(res);
+  } catch (e) {
+    status.textContent = '检查失败 · ' + e.message;
+    status.style.color = '#a33';
+  } finally {
+    btn.disabled = false;
   }
-  btn.disabled = false;
-  btn.textContent = '同步最新数据';
 }
 
 initDates();
